@@ -3,7 +3,7 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
-async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
+async fn budget_limited_turn_restores_queued_messages_with_images_and_elements() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
     let first_placeholder = "[Image #1]";
@@ -61,9 +61,10 @@ async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
     chat.bottom_pane
         .set_composer_text(existing_text, existing_elements, existing_images.clone());
 
-    // When interrupted, queued messages are merged into the composer; image placeholders
-    // must be renumbered to match the combined local image list.
-    handle_turn_interrupted(&mut chat, "turn-1");
+    // Budget-limited turns still restore all queued and in-progress input into
+    // a single composer draft, so placeholder ranges must be renumbered across
+    // the combined attachment list.
+    handle_budget_limited_turn(&mut chat, "turn-1");
 
     let first = "[Image #1] first".to_string();
     let second = "[Image #2] second".to_string();
@@ -97,6 +98,7 @@ async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
             existing_images[0].clone(),
         ]
     );
+    assert!(chat.input_queue.queued_user_messages.is_empty());
 }
 
 /// Entering review mode uses the hint provided by the review request.
