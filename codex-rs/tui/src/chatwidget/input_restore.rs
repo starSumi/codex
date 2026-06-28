@@ -144,14 +144,17 @@ impl ChatWidget {
 
     /// Handle a turn aborted due to user interrupt (Esc), budget exhaustion,
     /// or review completion.
-    /// When there are queued user messages, restore them into the composer
-    /// separated by newlines rather than auto-submitting the next one.
+    /// Interrupted turns usually restore queued follow-ups into the composer,
+    /// but if the user has already started a newer draft we preserve that draft
+    /// in place and let the explicitly queued follow-up start the next turn.
     pub(super) fn on_interrupted_turn(&mut self, reason: TurnAbortReason) {
         let cancelled_prompt = self.take_armed_cancel_edit_prompt(reason);
         // Finalize, log a gentle prompt, and clear running state.
         self.finalize_turn();
         let send_pending_steers_immediately =
             self.input_queue.submit_pending_steers_after_interrupt;
+        let start_next_queued_turn = self
+            .should_start_next_queued_turn_after_interrupt(reason, send_pending_steers_immediately);
         self.input_queue.submit_pending_steers_after_interrupt = false;
         if cancelled_prompt.is_none()
             && self.interrupted_turn_notice_mode != InterruptedTurnNoticeMode::Suppress
@@ -185,6 +188,8 @@ impl ChatWidget {
             } else if let Some(combined) = self.drain_pending_messages_for_restore() {
                 self.restore_composer_state(combined);
             }
+        } else if start_next_queued_turn {
+            self.maybe_send_next_queued_input();
         } else if let Some(combined) = self.drain_pending_messages_for_restore() {
             self.restore_composer_state(combined);
         }
@@ -195,6 +200,32 @@ impl ChatWidget {
         }
 
         self.request_redraw();
+    }
+
+    fn should_start_next_queued_turn_after_interrupt(
+        &self,
+        reason: TurnAbortReason,
+        send_pending_steers_immediately: bool,
+    ) -> bool {
+        if reason != TurnAbortReason::Interrupted
+            || send_pending_steers_immediately
+            || !self.input_queue.pending_steers.is_empty()
+            || !self.input_queue.rejected_steers_queue.is_empty()
+            || self.input_queue.queued_user_messages.is_empty()
+        {
+            return false;
+        }
+
+        let draft = self.bottom_pane.composer_draft_snapshot();
+        ThreadComposerState {
+            text: draft.text,
+            local_images: draft.local_images,
+            remote_image_urls: draft.remote_image_urls,
+            text_elements: draft.text_elements,
+            mention_bindings: draft.mention_bindings,
+            pending_pastes: draft.pending_pastes,
+        }
+        .has_content()
     }
 
     /// Merge pending steers, queued drafts, and the current composer state into a single message.

@@ -1468,12 +1468,26 @@ async fn interrupt_restores_queued_messages_into_composer() {
 }
 
 #[tokio::test]
-async fn interrupt_prepends_queued_messages_before_existing_composer_text() {
+async fn interrupt_starts_next_queued_turn_and_preserves_existing_composer_metadata() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
+    chat.thread_id = Some(ThreadId::new());
     chat.bottom_pane.set_task_running(/*running*/ true);
-    chat.bottom_pane
-        .set_composer_text("current draft".to_string(), Vec::new(), Vec::new());
+    let remote_url = "https://example.com/current-draft.png".to_string();
+    let local_image = PathBuf::from("/tmp/current-draft-local.png");
+    let placeholder = "[Image #2]";
+    let draft = format!("current draft with {placeholder}");
+    let placeholder_start = draft.find(placeholder).expect("placeholder in draft");
+    let draft_elements = vec![TextElement::new(
+        (placeholder_start..placeholder_start + placeholder.len()).into(),
+        Some(placeholder.to_string()),
+    )];
+    chat.set_remote_image_urls(vec![remote_url.clone()]);
+    chat.bottom_pane.set_composer_text(
+        draft.clone(),
+        draft_elements.clone(),
+        vec![local_image.clone()],
+    );
 
     chat.input_queue
         .queued_user_messages
@@ -1485,15 +1499,30 @@ async fn interrupt_prepends_queued_messages_before_existing_composer_text() {
 
     handle_turn_interrupted(&mut chat, "turn-1");
 
+    match next_submit_op(&mut op_rx) {
+        Op::UserTurn { items, .. } => assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: "first queued".to_string(),
+                text_elements: Vec::new(),
+            }]
+        ),
+        other => panic!("expected queued follow-up to start, got {other:?}"),
+    }
+
+    assert_eq!(chat.bottom_pane.composer_text(), draft);
+    assert_eq!(chat.bottom_pane.composer_text_elements(), draft_elements);
+    assert_eq!(chat.remote_image_urls(), vec![remote_url]);
     assert_eq!(
-        chat.bottom_pane.composer_text(),
-        "first queued\nsecond queued\ncurrent draft"
+        chat.bottom_pane.composer_local_image_paths(),
+        vec![local_image]
     );
-    assert!(chat.input_queue.queued_user_messages.is_empty());
-    assert!(
-        op_rx.try_recv().is_err(),
-        "unexpected outbound op after interrupt"
+    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+    assert_eq!(
+        chat.input_queue.queued_user_messages.front().unwrap().text,
+        "second queued"
     );
+    assert_no_submit_op(&mut op_rx);
 
     let _ = drain_insert_history(&mut rx);
 }
