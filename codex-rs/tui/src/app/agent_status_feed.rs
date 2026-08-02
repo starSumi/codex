@@ -77,6 +77,10 @@ impl AgentStatusThreadPreview {
         Self::from_events(agent_path, std::iter::empty())
     }
 
+    pub(super) fn latest_activity(&self) -> Option<&str> {
+        self.activity.last().map(String::as_str)
+    }
+
     fn from_events<'a>(
         agent_path: String,
         events: impl Iterator<Item = &'a ThreadBufferedEvent>,

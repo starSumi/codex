@@ -438,8 +438,8 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                       Subagents
                       Select an agent to watch. ⌥ + ← previous, ⌥ + → next.
 
-                    › 1. • Main [default] (current)  [root]
-                      2. • /root/worker              [child]
+                    › 1. • Main [default] (current)  idle · [root]
+                      2. • └ worker [worker]         idle · /root/worker
 
                       Press enter to confirm or esc to go back
                     "###

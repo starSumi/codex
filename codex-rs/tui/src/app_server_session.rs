@@ -235,6 +235,15 @@ pub(crate) fn source_agent_path(source: &SessionSource) -> Option<String> {
     }
 }
 
+pub(crate) fn source_parent_thread_id(source: &SessionSource) -> Option<ThreadId> {
+    match source {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id, ..
+        }) => Some(*parent_thread_id),
+        _ => None,
+    }
+}
+
 /// Uses the server capability when available and preserves compatibility with older servers.
 pub(crate) fn thread_blocks_direct_input(thread: &Thread) -> bool {
     thread

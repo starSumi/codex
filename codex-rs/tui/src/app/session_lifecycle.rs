@@ -9,6 +9,7 @@ use std::io;
 use super::agent_picker::AGENT_PICKER_VIEW_ID;
 use super::*;
 use crate::app_server_session::source_agent_path;
+use crate::app_server_session::source_parent_thread_id;
 use crate::app_server_session::thread_blocks_direct_input;
 use codex_config::types::ResumeCwdMode;
 use std::collections::HashSet;
@@ -170,39 +171,67 @@ impl App {
         let mut initial_selected_idx = selected;
         let items: Vec<SelectionItem> = self
             .agent_navigation
-            .ordered_threads()
+            .ordered_threads_for_picker(self.primary_thread_id)
             .into_iter()
             .enumerate()
-            .map(|(idx, (thread_id, entry))| {
+            .map(|(idx, (thread_id, entry, tree_depth))| {
                 if initial_selected_idx.is_none() && self.active_thread_id == Some(thread_id) {
                     initial_selected_idx = Some(idx);
                 }
                 let id = thread_id;
                 let is_primary = self.primary_thread_id == Some(thread_id);
-                let name = entry
-                    .agent_path
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|agent_path| !is_primary && !agent_path.is_empty())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| {
-                        format_agent_picker_item_name(
-                            entry.agent_nickname.as_deref(),
-                            entry.agent_role.as_deref(),
-                            is_primary,
-                        )
-                    });
+                let name = format_agent_picker_tree_name(
+                    entry.agent_path.as_deref(),
+                    format_agent_picker_item_name(
+                        entry.agent_nickname.as_deref(),
+                        entry.agent_role.as_deref(),
+                        is_primary,
+                    ),
+                    is_primary,
+                    Some(tree_depth),
+                );
                 let uuid = thread_id.to_string();
+                let status = agent_picker_status_label(entry);
+                let latest_activity = self
+                    .thread_event_channels
+                    .get(&thread_id)
+                    .and_then(|channel| channel.store.try_lock().ok())
+                    .and_then(|store| {
+                        super::agent_status_feed::AgentStatusThreadPreview::from_store(
+                            entry.agent_path.clone().unwrap_or_default(),
+                            &store,
+                        )
+                        .latest_activity()
+                        .map(ToOwned::to_owned)
+                    });
+                let description = latest_activity
+                    .map(|activity| {
+                        format!(
+                            "{status} · {}",
+                            format_agent_picker_activity_preview(&activity)
+                        )
+                    })
+                    .or_else(|| {
+                        entry
+                            .agent_path
+                            .as_deref()
+                            .map(|agent_path| format!("{status} · {agent_path}"))
+                    })
+                    .unwrap_or_else(|| status.to_string());
                 SelectionItem {
                     name: name.clone(),
-                    name_prefix_spans: agent_picker_status_dot_spans(entry.is_closed),
-                    description: Some(uuid.clone()),
+                    name_prefix_spans: agent_picker_status_dot_spans(entry),
+                    description: Some(description.clone()),
+                    selected_description: Some(format!("{status} · {uuid}")),
                     is_current: self.active_thread_id == Some(thread_id),
                     actions: vec![Box::new(move |tx| {
                         tx.send(AppEvent::SelectAgentThread(id));
                     })],
                     dismiss_on_select: true,
-                    search_value: Some(format!("{name} {uuid}")),
+                    search_value: Some(format!(
+                        "{name} {} {status} {description} {uuid}",
+                        entry.agent_path.as_deref().unwrap_or_default()
+                    )),
                     ..Default::default()
                 }
             })
@@ -289,6 +318,7 @@ impl App {
             Ok(thread) => {
                 let is_parent_owned = thread_blocks_direct_input(&thread);
                 let agent_path = source_agent_path(&thread.source);
+                let parent_thread_id = source_parent_thread_id(&thread.source);
                 let is_running = matches!(
                     thread.status,
                     codex_app_server_protocol::ThreadStatus::Active { .. }
@@ -315,6 +345,8 @@ impl App {
                     self.agent_navigation.mark_parent_owned(thread_id);
                 }
                 self.agent_navigation.set_agent_path(thread_id, agent_path);
+                self.agent_navigation
+                    .set_parent_thread_id(thread_id, parent_thread_id);
                 if is_running {
                     self.agent_navigation.mark_running(thread_id);
                 } else {
@@ -823,6 +855,7 @@ impl App {
         let mut refreshed_thread_ids = HashSet::new();
         for thread in find_loaded_subagent_threads_for_primary(threads, primary_thread_id) {
             let agent_path = thread.agent_path;
+            let parent_thread_id = thread.parent_thread_id;
             let has_live_channel = self
                 .thread_event_channels
                 .get(&thread.thread_id)
@@ -839,6 +872,8 @@ impl App {
             );
             self.agent_navigation
                 .set_agent_path(thread.thread_id, agent_path);
+            self.agent_navigation
+                .set_parent_thread_id(thread.thread_id, Some(parent_thread_id));
             // A live channel can have an empty store after a successful spawn. Only apply server
             // status for channels that would otherwise need another liveness read.
             if !has_live_channel {

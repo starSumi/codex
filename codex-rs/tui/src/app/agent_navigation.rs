@@ -45,6 +45,8 @@ pub(crate) struct AgentNavigationState {
     threads: HashMap<ThreadId, AgentPickerThreadEntry>,
     /// Stable first-seen traversal order for picker rows and keyboard cycling.
     order: Vec<ThreadId>,
+    /// Authoritative spawn-tree edge for each child, when supplied by thread metadata.
+    parent_threads: HashMap<ThreadId, ThreadId>,
     /// Threads with observed terminal liveness that must not be revived by delayed activity.
     stopped_threads: HashSet<ThreadId>,
     /// Spawned child threads whose instructions are owned by their parent agent.
@@ -196,6 +198,16 @@ impl AgentNavigationState {
         }
     }
 
+    pub(crate) fn set_parent_thread_id(
+        &mut self,
+        thread_id: ThreadId,
+        parent_thread_id: Option<ThreadId>,
+    ) {
+        if let Some(parent_thread_id) = parent_thread_id {
+            self.parent_threads.insert(thread_id, parent_thread_id);
+        }
+    }
+
     /// Marks a thread as closed without removing it from the traversal cache.
     ///
     /// Closed threads stay in the picker and in spawn order so users can still review them and so
@@ -221,6 +233,7 @@ impl AgentNavigationState {
     pub(crate) fn clear(&mut self) {
         self.threads.clear();
         self.order.clear();
+        self.parent_threads.clear();
         self.stopped_threads.clear();
         self.parent_owned_threads.clear();
         self.picker_refresh = None;
@@ -234,6 +247,7 @@ impl AgentNavigationState {
     pub(crate) fn remove(&mut self, thread_id: ThreadId) {
         self.threads.remove(&thread_id);
         self.order.retain(|candidate| *candidate != thread_id);
+        self.parent_threads.remove(&thread_id);
         self.stopped_threads.remove(&thread_id);
         self.parent_owned_threads.remove(&thread_id);
     }
@@ -259,6 +273,52 @@ impl AgentNavigationState {
             .iter()
             .filter_map(|thread_id| self.threads.get(thread_id).map(|entry| (*thread_id, entry)))
             .collect()
+    }
+
+    /// Returns picker rows in tree pre-order while preserving first-seen sibling order.
+    pub(crate) fn ordered_threads_for_picker(
+        &self,
+        primary_thread_id: Option<ThreadId>,
+    ) -> Vec<(ThreadId, &AgentPickerThreadEntry, usize)> {
+        fn append_subtree<'a>(
+            state: &'a AgentNavigationState,
+            thread_id: ThreadId,
+            depth: usize,
+            visited: &mut HashSet<ThreadId>,
+            rows: &mut Vec<(ThreadId, &'a AgentPickerThreadEntry, usize)>,
+        ) {
+            if !visited.insert(thread_id) {
+                return;
+            }
+            let Some(entry) = state.threads.get(&thread_id) else {
+                return;
+            };
+            rows.push((thread_id, entry, depth));
+            for child_id in &state.order {
+                if state.parent_threads.get(child_id) == Some(&thread_id) {
+                    append_subtree(state, *child_id, depth + 1, visited, rows);
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(self.threads.len());
+        let mut visited = HashSet::new();
+        if let Some(primary_thread_id) = primary_thread_id {
+            append_subtree(self, primary_thread_id, 0, &mut visited, &mut rows);
+        }
+        for thread_id in &self.order {
+            if visited.contains(thread_id) {
+                continue;
+            }
+            let fallback_depth = self
+                .threads
+                .get(thread_id)
+                .and_then(|entry| entry.agent_path.as_deref())
+                .map(agent_path_depth)
+                .unwrap_or(0);
+            append_subtree(self, *thread_id, fallback_depth, &mut visited, &mut rows);
+        }
+        rows
     }
 
     pub(crate) fn ordered_path_backed_subagent_threads(
@@ -387,6 +447,14 @@ impl AgentNavigationState {
     }
 }
 
+fn agent_path_depth(agent_path: &str) -> usize {
+    agent_path
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
+        .saturating_sub(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +505,38 @@ mod tests {
         assert_eq!(
             state.ordered_thread_ids(),
             vec![main_thread_id, first_agent_id, second_agent_id]
+        );
+    }
+
+    #[test]
+    fn picker_tree_order_and_depth_follow_parent_thread_edges() {
+        let (mut state, main_thread_id, first_agent_id, second_agent_id) = populated_state();
+        let nested_agent_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000104").expect("valid thread");
+        state.upsert(
+            nested_agent_id,
+            Some("Nested".to_string()),
+            None,
+            /*is_closed*/ false,
+        );
+        state.set_parent_thread_id(first_agent_id, Some(main_thread_id));
+        state.set_parent_thread_id(second_agent_id, Some(main_thread_id));
+        state.set_parent_thread_id(nested_agent_id, Some(first_agent_id));
+
+        let rows = state
+            .ordered_threads_for_picker(Some(main_thread_id))
+            .into_iter()
+            .map(|(thread_id, _, depth)| (thread_id, depth))
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            rows,
+            vec![
+                (main_thread_id, 0),
+                (first_agent_id, 1),
+                (nested_agent_id, 2),
+                (second_agent_id, 1),
+            ]
         );
     }
 

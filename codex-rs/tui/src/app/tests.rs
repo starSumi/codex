@@ -57,6 +57,7 @@ use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::FileUpdateChange;
+use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::McpServerElicitationRequest;
@@ -1611,12 +1612,39 @@ async fn open_agent_picker_selects_path_backed_agent() -> Result<()> {
     .expect("embedded app server");
     let thread_id =
         ThreadId::from_string("00000000-0000-0000-0000-000000000123").expect("valid thread id");
+    let nested_thread_id =
+        ThreadId::from_string("00000000-0000-0000-0000-000000000124").expect("valid thread id");
     app.thread_event_channels
         .insert(thread_id, ThreadEventChannel::new(/*capacity*/ 1));
     app.agent_navigation
         .record_sub_agent_activity(SubAgentActivityDisplay {
             thread_id,
             agent_path: "/root/worker".to_string(),
+            is_running_hint: true,
+        });
+    let nested_channel = ThreadEventChannel::new(/*capacity*/ 2);
+    {
+        let mut store = nested_channel.store.lock().await;
+        store.push_notification(ServerNotification::ItemCompleted(
+            ItemCompletedNotification {
+                item: ThreadItem::AgentMessage {
+                    id: "message-nested-agent".to_string(),
+                    text: "Reviewing the parent agent's focused changes.".to_string(),
+                    phase: None,
+                    memory_citation: None,
+                },
+                thread_id: nested_thread_id.to_string(),
+                turn_id: "turn-nested-agent".to_string(),
+                completed_at_ms: 1,
+            },
+        ));
+    }
+    app.thread_event_channels
+        .insert(nested_thread_id, nested_channel);
+    app.agent_navigation
+        .record_sub_agent_activity(SubAgentActivityDisplay {
+            thread_id: nested_thread_id,
+            agent_path: "/root/worker/reviewer".to_string(),
             is_running_hint: true,
         });
 

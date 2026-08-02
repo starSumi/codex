@@ -29,6 +29,7 @@ use std::collections::HashSet;
 const COLLAB_PROMPT_PREVIEW_GRAPHEMES: usize = 160;
 const COLLAB_AGENT_ERROR_PREVIEW_GRAPHEMES: usize = 160;
 const COLLAB_AGENT_RESPONSE_PREVIEW_GRAPHEMES: usize = 240;
+const AGENT_PICKER_ACTIVITY_PREVIEW_GRAPHEMES: usize = 72;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentPickerThreadEntry {
@@ -72,13 +73,53 @@ pub(crate) struct SpawnRequestSummary {
     pub(crate) reasoning_effort: ReasoningEffortConfig,
 }
 
-pub(crate) fn agent_picker_status_dot_spans(is_closed: bool) -> Vec<Span<'static>> {
-    let dot = if is_closed {
-        "•".into()
+pub(crate) fn agent_picker_status_label(entry: &AgentPickerThreadEntry) -> &'static str {
+    if entry.is_closed {
+        "closed"
+    } else if entry.is_running {
+        "working"
     } else {
+        "idle"
+    }
+}
+
+pub(crate) fn agent_picker_status_dot_spans(entry: &AgentPickerThreadEntry) -> Vec<Span<'static>> {
+    let dot = if entry.is_running && !entry.is_closed {
         "•".green()
+    } else {
+        "•".dim()
     };
     vec![dot, " ".into()]
+}
+
+pub(crate) fn format_agent_picker_tree_name(
+    agent_path: Option<&str>,
+    fallback_name: String,
+    is_primary: bool,
+    tree_depth: Option<usize>,
+) -> String {
+    if is_primary {
+        return fallback_name;
+    }
+
+    let path_segments = agent_path
+        .map(str::trim)
+        .unwrap_or_default()
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>();
+    let depth = tree_depth.unwrap_or_else(|| path_segments.len().saturating_sub(1));
+    let display_name = if fallback_name == "Agent" {
+        path_segments.last().copied().unwrap_or("Agent").to_string()
+    } else {
+        fallback_name
+    };
+    format!("{}└ {display_name}", "  ".repeat(depth.saturating_sub(1)))
+}
+
+pub(crate) fn format_agent_picker_activity_preview(activity: &str) -> String {
+    let single_line = activity.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_text(&single_line, AGENT_PICKER_ACTIVITY_PREVIEW_GRAPHEMES)
 }
 
 pub(crate) fn format_agent_picker_item_name(
@@ -679,6 +720,75 @@ mod tests {
     use ratatui::style::Modifier;
     use std::collections::HashMap;
 
+    #[test]
+    fn agent_picker_status_label_distinguishes_working_idle_and_closed() {
+        let mut entry = AgentPickerThreadEntry {
+            agent_nickname: None,
+            agent_role: None,
+            agent_path: Some("/root/worker".to_string()),
+            is_running: true,
+            is_closed: false,
+        };
+        assert_eq!(agent_picker_status_label(&entry), "working");
+
+        entry.is_running = false;
+        assert_eq!(agent_picker_status_label(&entry), "idle");
+
+        entry.is_running = true;
+        entry.is_closed = true;
+        assert_eq!(agent_picker_status_label(&entry), "closed");
+    }
+
+    #[test]
+    fn agent_picker_activity_preview_is_single_line_and_bounded() {
+        assert_eq!(
+            format_agent_picker_activity_preview("  first line\nsecond\tline  "),
+            "first line second line"
+        );
+        let preview = format_agent_picker_activity_preview(&"x".repeat(200));
+        assert!(preview.chars().count() <= AGENT_PICKER_ACTIVITY_PREVIEW_GRAPHEMES);
+        assert!(preview.ends_with("..."));
+    }
+
+    #[test]
+    fn agent_picker_tree_name_uses_canonical_path_depth() {
+        assert_eq!(
+            format_agent_picker_tree_name(
+                Some("/root/worker/reviewer"),
+                "Riley [reviewer]".to_string(),
+                /*is_primary*/ false,
+                /*tree_depth*/ None,
+            ),
+            "  └ Riley [reviewer]"
+        );
+        assert_eq!(
+            format_agent_picker_tree_name(
+                Some("/root/worker"),
+                "Agent".to_string(),
+                /*is_primary*/ false,
+                /*tree_depth*/ None,
+            ),
+            "└ worker"
+        );
+        assert_eq!(
+            format_agent_picker_tree_name(
+                None,
+                "Nash".to_string(),
+                /*is_primary*/ false,
+                /*tree_depth*/ Some(2),
+            ),
+            "  └ Nash"
+        );
+        assert_eq!(
+            format_agent_picker_tree_name(
+                Some("/root"),
+                "Main [default]".to_string(),
+                /*is_primary*/ true,
+                /*tree_depth*/ Some(0),
+            ),
+            "Main [default]"
+        );
+    }
     #[test]
     fn interacted_sub_agent_activity_does_not_change_liveness() {
         let item = ThreadItem::SubAgentActivity {
