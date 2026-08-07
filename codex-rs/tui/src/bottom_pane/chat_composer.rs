@@ -508,6 +508,12 @@ pub(crate) struct ChatComposer {
     vim_normal_keymap: VimNormalKeymap,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PasteOrigin {
+    Explicit,
+    BurstFlush,
+}
+
 /// A resolved legacy `$` target plus any catalog built while disambiguating shell syntax.
 struct MentionCompletionTarget {
     range: Range<usize>,
@@ -1127,9 +1133,13 @@ impl ChatComposer {
     ///   trailing space so the user can keep typing naturally.
     /// - Otherwise, inserts the pasted text directly into the textarea.
     ///
-    /// In all cases, clears any paste-burst Enter suppression state so a real paste cannot affect
-    /// the next user Enter key, then syncs popup state.
+    /// Explicit terminal paste events clear any paste-burst Enter suppression state so a real paste
+    /// cannot affect the next user Enter key, then sync popup state.
     pub fn handle_paste(&mut self, pasted: String) -> bool {
+        self.handle_paste_with_origin(pasted, PasteOrigin::Explicit)
+    }
+
+    fn handle_paste_with_origin(&mut self, pasted: String, origin: PasteOrigin) -> bool {
         let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
         let pasted = sanitize_user_text(&pasted);
         let char_count = pasted.chars().count();
@@ -1145,7 +1155,10 @@ impl ChatComposer {
         } else {
             self.insert_str(&pasted);
         }
-        self.draft.paste_burst.clear_after_explicit_paste();
+        match origin {
+            PasteOrigin::Explicit => self.draft.paste_burst.clear_after_explicit_paste(),
+            PasteOrigin::BurstFlush => self.draft.paste_burst.clear_after_burst_flush(),
+        }
         self.sync_popups();
         true
     }
@@ -3459,7 +3472,7 @@ impl ChatComposer {
     fn handle_paste_burst_flush(&mut self, now: Instant) -> bool {
         match self.draft.paste_burst.flush_if_due(now) {
             FlushResult::Paste(pasted) => {
-                self.handle_paste(pasted);
+                self.handle_paste_with_origin(pasted, PasteOrigin::BurstFlush);
                 true
             }
             FlushResult::Typed(ch) => {
@@ -8533,6 +8546,38 @@ mod tests {
             assert!(flushed, "expected paste burst to flush");
             assert_eq!(composer.draft.textarea.text(), "hi\nthere");
         }
+    }
+
+    /// Behavior: if a UI tick flushes a non-bracketed burst before the next Enter event arrives,
+    /// that Enter still belongs to the paste and must insert a newline instead of submitting the
+    /// first flushed line.
+    #[test]
+    fn timed_burst_flush_preserves_enter_suppression_for_next_event() {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+
+        let (mut composer, _rx) = new_test_composer();
+        let mut now = Instant::now();
+        let step = Duration::from_millis(1);
+
+        for ch in ['h', 'i'] {
+            let _ = composer.handle_input_basic_with_time(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                now,
+            );
+            now += step;
+        }
+
+        let flush_time = now + PasteBurst::recommended_active_flush_delay() + step;
+        assert!(composer.handle_paste_burst_flush(flush_time));
+
+        let (result, _) = composer.handle_submission_with_time(false, flush_time + step);
+        assert!(
+            matches!(result, InputResult::None),
+            "Enter immediately after a timed burst flush should insert a newline, not submit"
+        );
+        assert_eq!(composer.draft.textarea.text(), "hi\n");
     }
 
     /// Behavior: startup-pending submissions are queued immediately, so Enter should flush any

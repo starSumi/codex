@@ -454,6 +454,16 @@ impl PasteBurst {
         self.buffer.clear();
         self.pending_first_char = None;
     }
+
+    /// Clear buffered burst state after a timed flush while retaining the short Enter-suppression
+    /// window that belongs to the flushed paste payload.
+    pub fn clear_after_burst_flush(&mut self) {
+        self.last_plain_char_time = None;
+        self.consecutive_plain_char_burst = 0;
+        self.active = false;
+        self.buffer.clear();
+        self.pending_first_char = None;
+    }
 }
 
 pub(crate) fn retro_start_index(before: &str, retro_chars: usize) -> usize {
